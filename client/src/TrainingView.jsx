@@ -788,10 +788,18 @@ export function TrainingStudiesView({ role, products }) {
   const [selectedNutrient, setSelectedNutrient] = useState(ALL_NUTRIENTS_KEY);
   const [search, setSearch] = useState("");
   const [ingredientOptions, setIngredientOptions] = useState([]);
+  const [loadError, setLoadError] = useState("");
   const canEdit = role === "manager";
 
+  // A rejection here (e.g. a tab-permission mismatch) used to collapse into
+  // the exact same "No studies added yet." as a genuinely empty list —
+  // indistinguishable from the server actually having nothing, which is
+  // what made a real permissions bug look like silently lost data. Showing
+  // the failure explicitly means a gap like that surfaces immediately
+  // instead of looking like missing studies.
   const load = useCallback(() => {
-    api.getTrainingStudies().then((d) => setStudies(d.studies || [])).catch(() => setStudies([]));
+    setLoadError("");
+    api.getTrainingStudies().then((d) => setStudies(d.studies || [])).catch((e) => { setStudies([]); setLoadError(e.message || "Couldn't load studies."); });
   }, []);
   useEffect(() => { load(); }, [load]);
   useEffect(() => {
@@ -852,7 +860,8 @@ export function TrainingStudiesView({ role, products }) {
       <AddTrainingStudyForm onAdded={load} ingredientOptions={ingredientOptions} />
 
       {studies === null && <div style={{ fontSize: 12.5, color: "#8A8272" }}>Loading…</div>}
-      {studies && studies.length === 0 && <EmptyState text="No studies added yet." />}
+      {loadError && <div style={{ fontSize: 12.5, color: "#B33A3A", marginBottom: 10 }}>Couldn't load studies: {loadError}</div>}
+      {studies && studies.length === 0 && !loadError && <EmptyState text="No studies added yet." />}
 
       {studies && studies.length > 0 && (
         <>

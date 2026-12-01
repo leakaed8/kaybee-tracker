@@ -4249,7 +4249,15 @@ app.get("/api/training-progress", requireTabAccess("training"), async (req, res)
 // pages, etc.) reps can consult while pitching a product — no content is
 // hosted here, just a title, the URL, and an optional note on why it's
 // relevant.
-app.get("/api/training-studies", requireTabAccess("training"), async (req, res) => {
+// Gated on Recall ("Product Expert"), not Training — Studies was re-routed
+// under Product Expert (see RecallView.jsx's own comment on this), but this
+// route was left checking the OLD tab's permission. A rep granted Product
+// Expert access (the only way to even reach this screen — there's no other
+// nav path to it) but not the separate, unrelated Training-videos toggle
+// would successfully ADD a study (that route is ungated) and then see
+// "No studies added yet" forever after, since this read was silently
+// rejected and the client swallows the error into an empty list.
+app.get("/api/training-studies", requireTabAccess("recall"), async (req, res) => {
   try {
     const rows = await db.getAllRows("TrainingStudies");
     const studies = rows.map(parseTrainingStudy).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
@@ -4339,7 +4347,7 @@ app.delete("/api/admin/training-studies/:id", requireManager, async (req, res) =
 // nudge (below) know which studies a rep has already gotten to, the same
 // way TrainingProgress tracks video completion. One row per employee per
 // study; re-opening just bumps viewedAt rather than piling up duplicates.
-app.post("/api/training-studies/:id/viewed", requireTabAccess("training"), async (req, res) => {
+app.post("/api/training-studies/:id/viewed", requireTabAccess("recall"), async (req, res) => {
   try {
     if (!req.repName) return res.status(403).json({ error: "Employees only." });
     const studies = await db.getAllRows("TrainingStudies");
@@ -4364,8 +4372,11 @@ app.post("/api/training-studies/:id/viewed", requireTabAccess("training"), async
 // Open to any employee, not just managers — a narrow, single-field version
 // of the full (manager-only) edit below, specifically so the backlog of
 // untagged studies can get tagged quickly by whoever notices one, without
-// needing full edit rights over the title/URL/notes.
-app.patch("/api/training-studies/:id/nutrient", requireTabAccess("training"), async (req, res) => {
+// needing full edit rights over the title/URL/notes. Gated on Recall, same
+// as the list route above — Studies has no nav path outside Product
+// Expert, so a "just Training, not Recall" case can't actually reach this
+// button in practice.
+app.patch("/api/training-studies/:id/nutrient", requireTabAccess("recall"), async (req, res) => {
   try {
     const { nutrient } = req.body;
     if (!nutrient || !String(nutrient).trim()) return res.status(400).json({ error: "nutrient is required" });
@@ -4388,7 +4399,7 @@ app.patch("/api/training-studies/:id/nutrient", requireTabAccess("training"), as
 // always line up regardless of how either side is named. Open to any
 // employee, same reasoning as the nutrient quick-tag above — whoever
 // notices a study isn't showing up where it should can fix it themselves.
-app.patch("/api/training-studies/:id/ingredient", requireTabAccess("training"), async (req, res) => {
+app.patch("/api/training-studies/:id/ingredient", requireTabAccess("recall"), async (req, res) => {
   try {
     const { ingredientId } = req.body;
     // "" is a valid value here (unlink), unlike /nutrient which requires a
@@ -4404,10 +4415,11 @@ app.patch("/api/training-studies/:id/ingredient", requireTabAccess("training"), 
 
 // The flat ingredient list a study can be linked to — every
 // "category" (e.g. "Magnesium", "Vitamin B12") a product can already be
-// linked to in Product Expert -> Products. Gated on Training tab access
-// (not Recall) since tagging a study shouldn't require full Product Expert
-// access, matching the nutrient quick-tag route's own gating above.
-app.get("/api/training-studies/ingredient-options", requireTabAccess("training"), async (req, res) => {
+// linked to in Product Expert -> Products. Gated on Recall, matching the
+// list/quick-tag routes above — Studies has no nav path outside Product
+// Expert, so there's no real case left where Training access alone would
+// need this without also having Recall.
+app.get("/api/training-studies/ingredient-options", requireTabAccess("recall"), async (req, res) => {
   try {
     await ensureRecallCategoriesSeeded();
     await ensureRecallB12Seeded();
