@@ -158,6 +158,10 @@ const CACHEABLE_TABS = new Set([
   // dropdown) in addition to the existing Samples-tab reads — same
   // every-write-invalidates-it safety net as every other cached tab above.
   "SamplePrepStock",
+  // Checked on every Check-In load (to show/hide the monthly quiz banner) —
+  // edited at most once a month by a manager, read by every med rep far
+  // more often than that.
+  "MonthlyQuizzes", "MonthlyQuizResponses",
 ]);
 const READ_CACHE_TTL_MS = 20 * 1000;
 const readCache = new Map(); // tab -> { data, expiresAt }
@@ -678,6 +682,23 @@ const SCHEMAS = {
   // reads or writes this anymore; left in place rather than dropped so no
   // historical data is lost.
   ReorderDataGapNotes: ["id", "productName", "startYear", "startMonth", "endYear", "endMonth", "status", "confirmedBy", "confirmedAt"],
+
+  // ---------- Monthly Med Rep Quiz ----------
+  // One row per calendar month ("2027-01"), upserted by monthKey (never
+  // duplicated) — the SAME manager-pasted-JSON quiz format TrainingVideos.quiz
+  // already uses (see validateTrainingQuiz), reused as-is rather than
+  // inventing a parallel question-builder. A short refresher on doctor
+  // approach/sample-timing/relationship-building, not product knowledge —
+  // that's what Product Expert -> Studies and the training videos are for.
+  MonthlyQuizzes: ["id", "monthKey", "quiz", "createdBy", "createdAt"],
+  // One row per rep per month attempt — never overwritten once submitted
+  // (one attempt per rep per month, same "it's a check-in on the habit,
+  // not a test to grind" reasoning as the monthly cadence itself). No
+  // stored score column, matching TrainingProgress's own shape exactly —
+  // correctness is cheap to derive at render time by comparing `responses`
+  // against that month's MonthlyQuizzes.quiz, same as TrainingQuiz's own
+  // immediate-feedback UI already does.
+  MonthlyQuizResponses: ["id", "repName", "monthKey", "responses", "completedAt"],
 };
 
 const VISIT_EXPORT_HEADERS = ["client", "notes", "coordsLat", "coordsLng", "time"];

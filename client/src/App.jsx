@@ -20,6 +20,7 @@ import { api } from "./api.js";
 import { TrainingVideosView, TrainingStudiesView } from "./TrainingView.jsx";
 import { RecallView } from "./RecallView.jsx";
 import { ScheduleView } from "./ScheduleView.jsx";
+import { MonthlyQuizBanner, MonthlyQuizAdminSection } from "./MonthlyQuizView.jsx";
 import {
   daysUntil, fmtDate, turnoverPct, zoneFor, isSlowMover, isAtRisk, effectiveSold90, lifecyclePct, TIER_CADENCE, haversineKm, daysSince, parseExcelCellDate,
   computeLeadScore, todayBeirutStr, beirutDateStrOfInstant, fmtDateOfInstant, fmtTime, fmtDateTime, addDaysToDateStr, weekdayOfDateStr,
@@ -877,6 +878,7 @@ export default function App() {
             Couldn't reach the server: {loadError}
           </div>
         )}
+        {role === "rep" && !isSupervisor && canMed && <MonthlyQuizBanner />}
         {!loaded && !loadError && (
           <div style={{ textAlign: "center", padding: "60px 0", color: "#8A8272" }}>
             <Loader2 size={20} className="spin" /> Loading your team's data…
@@ -19260,6 +19262,12 @@ function SettingsView({ role, slowThreshold, setSlowThreshold, repPhone, setRepP
       {role === "manager" && (
         <CollapsibleSection title="Sales reps">
           <RepsManagementSection onRepsChanged={onRepsChanged} />
+        </CollapsibleSection>
+      )}
+
+      {role === "manager" && (
+        <CollapsibleSection title="Monthly Med Rep Quiz">
+          <MonthlyQuizAdminSection />
         </CollapsibleSection>
       )}
 

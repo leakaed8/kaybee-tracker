@@ -124,7 +124,7 @@ function TrainingVideoPlayer({ videoId, repName, onEnded }) {
 // model answer (never auto-graded); multiple-choice gives immediate
 // correct/incorrect feedback. Nothing here calls out to any AI/LLM — the
 // quiz content was pasted in once, ahead of time, by an admin.
-function TrainingQuiz({ quiz, onSubmit, submitting }) {
+export function TrainingQuiz({ quiz, onSubmit, submitting }) {
   const [stepIndex, setStepIndex] = useState(0);
   const [responses, setResponses] = useState(() => quiz.map((q) => ({
     type: q.type,
@@ -207,6 +207,11 @@ function TrainingQuiz({ quiz, onSubmit, submitting }) {
               </button>
             );
           })}
+          {r.selectedOption !== null && q.explanation && (
+            <div style={{ fontSize: 12.5, color: "#5B5445", background: "#FAF7F2", border: "1px solid #E5DFD3", borderRadius: 8, padding: 10, marginTop: 2 }}>
+              {q.explanation}
+            </div>
+          )}
         </div>
       )}
 

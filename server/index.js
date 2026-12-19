@@ -278,6 +278,16 @@ const DEFAULT_TAB_VISIBILITY = {
   // open to the whole sales team by default, same as cadence.
   medicalPromotion: { manager: true, salesRep: true, medRep: true, supervisor: true },
 };
+// Reps.supplementStoresOnly/medRepOnly keep their original (now misleading)
+// column names — they're really just "is a sales rep" / "is a med rep" tags
+// (see the isSalesRep/isMedRep derivation near requireAuth), and neither set
+// means uncategorized = counts as both. A rep who's ONLY a sales rep
+// (supplementStoresOnly true, medRepOnly not) is excluded; supervisors don't
+// do field visits themselves, so they're excluded regardless of either flag.
+function isMedRepRow(r) {
+  return r.isSupervisor !== "true" && (r.medRepOnly === "true" || r.supplementStoresOnly !== "true");
+}
+
 function isTabVisibleFor(tabVisibility, tabKey, role, isSupervisor, isSalesRep, isMedRep) {
   const v = (tabVisibility && tabVisibility[tabKey]) || DEFAULT_TAB_VISIBILITY[tabKey];
   if (!v) return false;
@@ -4238,6 +4248,227 @@ app.get("/api/training-progress", requireTabAccess("training"), async (req, res)
       progress = progress.filter((p) => p.employeeId === req.repName);
     }
     res.json({ progress });
+  } catch (e) {
+    logErr(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// --- Monthly Med Rep Quiz ---------------------------------------------------
+// A short, manager-authored refresher on HOW to approach a doctor and WHEN
+// to give samples — habit reinforcement, not product/clinical knowledge
+// (that's what Training videos and Product Expert -> Studies already cover).
+// Reuses the exact same quiz JSON format and validation TrainingVideos.quiz
+// already established (see validateTrainingQuiz above) rather than building
+// a second question format. One quiz per calendar month, upserted by
+// monthKey; one attempt per rep per month, never overwritten once
+// submitted. Open to every employee (not gated on a Settings tab toggle,
+// unlike Training/Recall) — this is a standing habit check for the whole
+// field team, not an opt-in reference tool a manager turns on per rep.
+
+function currentQuizMonthKey() {
+  return todayBeirutStr().slice(0, 7);
+}
+
+// A real, usable quiz from day one rather than an empty admin screen a
+// manager has to fill in before the feature means anything. Seeded ONCE,
+// for whichever month is current the first time this runs — never
+// overwrites a month a manager has already set up (checked by monthKey,
+// same "don't clobber real data" rule every other seed function here
+// follows), and a manager can freely edit or replace it afterward from
+// Settings -> Monthly Med Rep Quiz.
+const MONTHLY_QUIZ_STARTER = [
+  {
+    type: "multiple_choice",
+    question: "You walk into a doctor's office you've never visited before, during their clinic hours. What's the right opening move?",
+    options: [
+      "Introduce yourself to the front desk/staff first and ask for a short, convenient time to meet the doctor — never interrupt a patient consultation",
+      "Walk straight into the doctor's room since you're already there",
+      "Leave samples with the receptionist and come back another day without trying to meet the doctor",
+      "Wait outside the door until the doctor notices you",
+    ],
+    correct_answer: 0,
+    explanation: "Respecting the clinic's flow builds trust from the very first visit — a doctor who feels interrupted mid-consultation remembers that, not your product.",
+  },
+  {
+    type: "multiple_choice",
+    question: "A doctor seems rushed and only has 2 minutes for you today. What should you do?",
+    options: [
+      "Rush through your full planned pitch anyway so you don't waste the trip",
+      "Keep it short and focused — one key message, confirm when to follow up, and leave on good terms",
+      "Reschedule entirely and leave without saying anything",
+      "Wait around until they have more time",
+    ],
+    correct_answer: 1,
+    explanation: "A short, respectful visit that ends well is worth more than a rushed, ignored pitch — it's what earns you a longer slot next time.",
+  },
+  {
+    type: "multiple_choice",
+    question: "When is it appropriate to give a doctor product samples?",
+    options: [
+      "On every single visit, regardless of whether they asked or it came up",
+      "Only after they've shown real interest or asked about a specific product, and when it's relevant to patients they're currently treating",
+      "Only on the first visit, to make a good impression",
+      "Only at the end of the month, to use up leftover stock",
+    ],
+    correct_answer: 1,
+    explanation: "Samples are a tool to support a real clinical conversation, not a default gift — handing them out regardless of relevance reads as a sales tactic, not as useful help for the doctor's patients.",
+  },
+  {
+    type: "multiple_choice",
+    question: "A doctor you've visited regularly for months still doesn't prescribe your product. What's the best approach?",
+    options: [
+      "Stop visiting them — they're clearly not worth the time",
+      "Keep visiting, but also ask directly (respectfully) what's holding them back, and listen to the real answer",
+      "Give them more samples until they prescribe it",
+      "Complain to their colleagues about it",
+    ],
+    correct_answer: 1,
+    explanation: "A relationship that isn't converting yet is still a relationship — understanding the real objection (cost, a patient reaction, unfamiliarity) is how you actually move it forward, instead of guessing.",
+  },
+  {
+    type: "multiple_choice",
+    question: "What's the best way to keep a good relationship with a doctor growing over time?",
+    options: [
+      "Visit as often as possible, regardless of whether there's anything new to say",
+      "Space visits based on their actual cadence/preference, bring something relevant each time (a study, a patient-fit insight, an honest follow-up on a previous conversation), and actually remember what they told you last time",
+      "Only show up when you need something from them",
+      "Send the same message every visit so they always know what to expect",
+    ],
+    correct_answer: 1,
+    explanation: "Consistency plus relevance is what separates a rep a doctor is glad to see from one they tolerate — showing up with nothing new, or too often, wears a relationship down rather than building it.",
+  },
+  {
+    type: "multiple_choice",
+    question: "A doctor mentions a patient had a mild reaction to a product you promote. What should you do?",
+    options: [
+      "Downplay it and move the conversation along quickly",
+      "Take it seriously, ask for the details, and follow the company's actual process for logging/reporting it — never dismiss a safety concern to protect a pitch",
+      "Tell them it's probably unrelated without knowing the details",
+      "Avoid that doctor going forward",
+    ],
+    correct_answer: 1,
+    explanation: "How you handle a safety concern is one of the biggest trust signals a doctor will ever see from you — dismissing it, even once, can undo months of relationship-building.",
+  },
+];
+let monthlyQuizSeedChecked = false;
+const ensureMonthlyQuizSeeded = singleFlight(async function ensureMonthlyQuizSeeded() {
+  if (monthlyQuizSeedChecked) return;
+  const existing = await db.getAllRows("MonthlyQuizzes");
+  if (existing.length === 0) {
+    const monthKey = currentQuizMonthKey();
+    await db.appendRow("MonthlyQuizzes", {
+      id: `mq${crypto.randomUUID()}`, monthKey, quiz: JSON.stringify(MONTHLY_QUIZ_STARTER),
+      createdBy: "System (starter quiz)", createdAt: new Date().toISOString(),
+    });
+  }
+  monthlyQuizSeedChecked = true;
+});
+
+app.get("/api/monthly-quiz", async (req, res) => {
+  try {
+    if (!req.repName) return res.status(403).json({ error: "Employees only." });
+    await ensureMonthlyQuizSeeded();
+    const monthKey = currentQuizMonthKey();
+    const [quizRows, responseRows] = await Promise.all([
+      db.getAllRows("MonthlyQuizzes"),
+      db.getAllRows("MonthlyQuizResponses"),
+    ]);
+    const quizRow = quizRows.find((q) => q.monthKey === monthKey);
+    const myResponse = responseRows.find((r) => r.monthKey === monthKey && r.repName === req.repName);
+    if (!quizRow) return res.json({ monthKey, quiz: null, completed: false, myResponses: null });
+    let quiz = [];
+    try { quiz = JSON.parse(quizRow.quiz); } catch { quiz = []; }
+    let myResponses = null;
+    if (myResponse) {
+      try { myResponses = JSON.parse(myResponse.responses); } catch { myResponses = []; }
+    }
+    res.json({ monthKey, quiz, completed: !!myResponse, myResponses });
+  } catch (e) {
+    logErr(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post("/api/monthly-quiz/responses", async (req, res) => {
+  try {
+    if (!req.repName) return res.status(403).json({ error: "Employees only." });
+    const { responses } = req.body;
+    if (!Array.isArray(responses)) return res.status(400).json({ error: "responses must be an array" });
+    const monthKey = currentQuizMonthKey();
+
+    const quizRows = await db.getAllRows("MonthlyQuizzes");
+    const quizRow = quizRows.find((q) => q.monthKey === monthKey);
+    if (!quizRow) return res.status(404).json({ error: "No quiz has been set up for this month yet." });
+
+    const existingResponses = await db.getAllRows("MonthlyQuizResponses");
+    if (existingResponses.some((r) => r.monthKey === monthKey && r.repName === req.repName)) {
+      return res.status(400).json({ error: "You've already submitted this month's quiz." });
+    }
+
+    const row = {
+      id: `mqr${crypto.randomUUID()}`,
+      repName: req.repName,
+      monthKey,
+      responses: JSON.stringify(responses),
+      completedAt: new Date().toISOString(),
+    };
+    await db.appendRow("MonthlyQuizResponses", row);
+    res.json({ ok: true, monthKey });
+  } catch (e) {
+    logErr(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Manager-only authoring + results — same "paste the quiz JSON" convention
+// as the training-video admin UI (see AddTrainingVideoForm/EditTrainingVideoForm
+// in TrainingView.jsx), reused as-is rather than building a question editor.
+app.post("/api/admin/monthly-quiz", requireManager, async (req, res) => {
+  try {
+    const { monthKey, quiz } = req.body;
+    if (!monthKey || !/^\d{4}-\d{2}$/.test(monthKey)) return res.status(400).json({ error: "monthKey must be \"YYYY-MM\"." });
+    const validationError = validateTrainingQuiz(quiz);
+    if (validationError) return res.status(400).json({ error: validationError });
+
+    const rows = await db.getAllRows("MonthlyQuizzes");
+    const existing = rows.find((q) => q.monthKey === monthKey);
+    const patch = { quiz: JSON.stringify(quiz), createdBy: req.repName || "Manager", createdAt: new Date().toISOString() };
+    if (existing) {
+      await db.updateRowById("MonthlyQuizzes", existing.id, patch);
+      return res.json({ ok: true, monthKey });
+    }
+    await db.appendRow("MonthlyQuizzes", { id: `mq${crypto.randomUUID()}`, monthKey, ...patch });
+    res.json({ ok: true, monthKey });
+  } catch (e) {
+    logErr(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.get("/api/admin/monthly-quiz/:monthKey", requireManager, async (req, res) => {
+  try {
+    await ensureMonthlyQuizSeeded();
+    const { monthKey } = req.params;
+    const [quizRows, responseRows, reps] = await Promise.all([
+      db.getAllRows("MonthlyQuizzes"),
+      db.getAllRows("MonthlyQuizResponses"),
+      db.getAllRows("Reps"),
+    ]);
+    const quizRow = quizRows.find((q) => q.monthKey === monthKey);
+    let quiz = [];
+    if (quizRow) { try { quiz = JSON.parse(quizRow.quiz); } catch { quiz = []; } }
+    const medReps = reps.filter(isMedRepRow).map((r) => r.name);
+    const responses = responseRows
+      .filter((r) => r.monthKey === monthKey)
+      .map((r) => {
+        let parsed = [];
+        try { parsed = JSON.parse(r.responses); } catch { parsed = []; }
+        return { repName: r.repName, completedAt: r.completedAt, responses: parsed };
+      });
+    const completedNames = new Set(responses.map((r) => r.repName));
+    const notYetCompleted = medReps.filter((n) => !completedNames.has(n));
+    res.json({ monthKey, quiz, responses, notYetCompleted });
   } catch (e) {
     logErr(e);
     res.status(500).json({ error: e.message });
@@ -15356,6 +15587,41 @@ async function checkDailyActivityDigest() {
 }
 const DAILY_ACTIVITY_DIGEST_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 
+// Pings every med rep once, on the 1st of each Beirut calendar month, that
+// this month's quiz is ready — the whole point of the monthly cadence is
+// that nobody has to remember to go check for it themselves. Idempotent via
+// Settings.lastQuizReminderMonth, same "already did this period, skip" guard
+// checkDailyActivityDigest uses above; runs hourly but only actually does
+// anything on day 1, past a sane morning hour, and only if a manager has
+// actually set up a quiz for this month (no quiz = no notification, not an
+// empty one).
+const MONTHLY_QUIZ_REMINDER_HOUR = 9;
+async function checkMonthlyQuizReminder() {
+  try {
+    const now = new Date();
+    if (beirutDateParts(now).day !== 1) return;
+    if (beirutHour(now) < MONTHLY_QUIZ_REMINDER_HOUR) return;
+    const monthKey = currentQuizMonthKey();
+    const settings = await db.getSettings();
+    if (settings.lastQuizReminderMonth === monthKey) return;
+
+    const quizRows = await db.getAllRows("MonthlyQuizzes");
+    const quizRow = quizRows.find((q) => q.monthKey === monthKey);
+    if (!quizRow) return; // nothing set up yet this month — stay quiet, check again next hour
+
+    const reps = await db.getAllRows("Reps");
+    const medReps = reps.filter(isMedRepRow).map((r) => r.name);
+    const subs = await db.getAllRows("PushSubscriptions");
+    for (const repName of medReps) {
+      await notifyRep(repName, { title: "This month's quiz is ready", body: "A quick refresher on doctor visits and sample timing — open Check-In to take it.", url: "/" }, subs);
+    }
+    await db.setSettings({ lastQuizReminderMonth: monthKey });
+  } catch (e) {
+    console.error("checkMonthlyQuizReminder failed", e);
+  }
+}
+const MONTHLY_QUIZ_REMINDER_CHECK_INTERVAL_MS = 60 * 60 * 1000;
+
 // --- Visit follow-ups ---------------------------------------------------
 // A rep can schedule a follow-up (2d/3d/1w/2w/1m from now) right after
 // logging a visit. When the due date arrives, the owning rep gets a
@@ -15920,6 +16186,8 @@ if (telegram.isConfigured()) {
   setTimeout(asBackgroundJob(checkInventoryUpdateReminder), STARTUP_BACKGROUND_JOB_DELAY_MS);
   setTimeout(asBackgroundJob(checkDailyActivityDigest), STARTUP_BACKGROUND_JOB_DELAY_MS);
   setInterval(asBackgroundJob(checkDailyActivityDigest), DAILY_ACTIVITY_DIGEST_CHECK_INTERVAL_MS);
+  setTimeout(asBackgroundJob(checkMonthlyQuizReminder), STARTUP_BACKGROUND_JOB_DELAY_MS);
+  setInterval(asBackgroundJob(checkMonthlyQuizReminder), MONTHLY_QUIZ_REMINDER_CHECK_INTERVAL_MS);
   setInterval(asBackgroundJob(checkMonthlyDigest), MONTHLY_DIGEST_CHECK_INTERVAL_MS);
   setInterval(asBackgroundJob(checkFollowUpReminders), FOLLOWUP_CHECK_INTERVAL_MS);
   setInterval(asBackgroundJob(checkTomorrowScheduleDigest), FOLLOWUP_CHECK_INTERVAL_MS);
