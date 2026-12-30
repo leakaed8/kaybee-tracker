@@ -458,6 +458,27 @@ export default function App() {
   const [pendingSamplesCount, setPendingSamplesCount] = useState(() => loadPendingSamples().length);
   const [pendingFollowUpsCount, setPendingFollowUpsCount] = useState(() => loadPendingFollowUps().length);
 
+  // The "✓ Saved" popup that confirms something queued offline actually made
+  // it to the server — a rep who saved a visit hours ago with no signal has
+  // no other way to know it really went through once she's back online,
+  // short of digging through Today's visits herself.
+  const [syncedPopup, setSyncedPopup] = useState(null); // { parts: string[] } | null
+  const syncedPopupTimerRef = useRef(null);
+  const reportSynced = useCallback((counts) => {
+    const parts = [];
+    if (counts.visits) parts.push(`${counts.visits} visit${counts.visits === 1 ? "" : "s"}`);
+    if (counts.orders) parts.push(`${counts.orders} order${counts.orders === 1 ? "" : "s"}`);
+    if (counts.samples) parts.push(`${counts.samples} sample record${counts.samples === 1 ? "" : "s"}`);
+    if (counts.followUps) parts.push(`${counts.followUps} follow-up${counts.followUps === 1 ? "" : "s"}`);
+    if (counts.doctors) parts.push(`${counts.doctors} doctor${counts.doctors === 1 ? "" : "s"}`);
+    if (counts.punches) parts.push(`${counts.punches} punch${counts.punches === 1 ? "" : "es"}`);
+    if (parts.length === 0) return;
+    clearTimeout(syncedPopupTimerRef.current);
+    setSyncedPopup({ parts });
+    syncedPopupTimerRef.current = setTimeout(() => setSyncedPopup(null), 7000);
+  }, []);
+  useEffect(() => () => clearTimeout(syncedPopupTimerRef.current), []);
+
   const queuePunchOffline = useCallback((type, coords) => {
     const localKey = `local_${Date.now()}_${Math.random().toString(36).slice(2)}`;
     const entry = { type, coords, time: new Date().toISOString(), localKey };
@@ -576,10 +597,16 @@ export default function App() {
 
   useEffect(() => {
     if (authState !== "in" || role !== "rep") return;
+    // Each sync function below returns how many of ITS OWN items actually
+    // went through this pass — trySyncAll adds these up into one summary so
+    // the rep gets a single "✓ Saved — ..." confirmation once reception
+    // returns, instead of no feedback at all that a thing saved offline
+    // hours ago actually made it to the server.
     const trySyncPendingVisits = async () => {
       const pending = loadPendingVisits();
-      if (pending.length === 0) return;
+      if (pending.length === 0) return { visits: 0, orders: 0, samples: 0, followUps: 0 };
       const remaining = [];
+      const synced = { visits: 0, orders: 0, samples: 0, followUps: 0 };
       for (const v of pending) {
         // A visit queued because there was no reception already has its
         // real GPS fix attached — only a visit queued for missing GPS needs
@@ -588,6 +615,7 @@ export default function App() {
         if (!coords) { remaining.push(v); continue; }
         try {
           const created = await api.addVisit({ ...v, coords });
+          synced.visits += 1;
           // The visit is in — if an order was riding along on it, it can
           // finally get a real visitId. Try it right away; if reception
           // drops again mid-way, it's not lost, just handed to the ordinary
@@ -595,6 +623,7 @@ export default function App() {
           if (v.pendingOrder) {
             try {
               await api.createOrder({ ...v.pendingOrder, visitId: created.id });
+              synced.orders += 1;
             } catch (orderErr) {
               queueOrderOffline({ payload: { ...v.pendingOrder, visitId: created.id }, queuedAt: new Date().toISOString() });
             }
@@ -607,6 +636,7 @@ export default function App() {
           if (v.pendingSamples) {
             try {
               await api.addSamples({ ...v.pendingSamples, visitId: created.id });
+              synced.samples += 1;
             } catch (samplesErr) {
               queueSamplesOffline({ payload: { ...v.pendingSamples, visitId: created.id }, queuedAt: new Date().toISOString() });
             }
@@ -616,6 +646,7 @@ export default function App() {
             try {
               if (action === "stop") await api.stopFollowUp({ ...payload, visitId: created.id });
               else await api.scheduleFollowUp({ ...payload, visitId: created.id });
+              synced.followUps += 1;
             } catch (followUpErr) {
               queueFollowUpOffline({ action, payload: { ...payload, visitId: created.id }, queuedAt: new Date().toISOString() });
             }
@@ -630,10 +661,11 @@ export default function App() {
         refreshLive({ fresh: true });
         refreshReference({ fresh: true }); // a synced visit can silently set assignedRep server-side
       }
+      return synced;
     };
     const trySyncPendingOrders = async () => {
       const pending = loadPendingOrders();
-      if (pending.length === 0) return;
+      if (pending.length === 0) return 0;
       const remaining = [];
       for (const o of pending) {
         try {
@@ -646,10 +678,11 @@ export default function App() {
       savePendingOrders(remaining);
       setPendingOrderCount(remaining.length);
       if (remaining.length !== pending.length) refreshLive({ fresh: true });
+      return pending.length - remaining.length;
     };
     const trySyncPendingSamples = async () => {
       const pending = loadPendingSamples();
-      if (pending.length === 0) return;
+      if (pending.length === 0) return 0;
       const remaining = [];
       for (const s of pending) {
         try {
@@ -661,10 +694,11 @@ export default function App() {
       savePendingSamples(remaining);
       setPendingSamplesCount(remaining.length);
       if (remaining.length !== pending.length) refreshLive({ fresh: true });
+      return pending.length - remaining.length;
     };
     const trySyncPendingFollowUps = async () => {
       const pending = loadPendingFollowUps();
-      if (pending.length === 0) return;
+      if (pending.length === 0) return 0;
       const remaining = [];
       for (const f of pending) {
         try {
@@ -677,6 +711,7 @@ export default function App() {
       savePendingFollowUps(remaining);
       setPendingFollowUpsCount(remaining.length);
       if (remaining.length !== pending.length) refreshLive({ fresh: true });
+      return pending.length - remaining.length;
     };
     // Runs before trySyncPendingVisits — a visit queued against a doctor
     // that's itself still pending would otherwise fail every retry (POST
@@ -686,7 +721,7 @@ export default function App() {
     // all a dependent visit needs to go through right after.
     const trySyncPendingDoctors = async () => {
       const pending = loadPendingDoctors();
-      if (pending.length === 0) return;
+      if (pending.length === 0) return 0;
       const remaining = [];
       for (const d of pending) {
         const { localKey, queuedAt, ...payload } = d;
@@ -699,6 +734,7 @@ export default function App() {
       savePendingDoctors(remaining);
       setPendingDoctors(remaining);
       if (remaining.length !== pending.length) refreshReference({ fresh: true });
+      return pending.length - remaining.length;
     };
     // Same as visits (see the comment on "time" there) — the server always
     // stamps a punch with the moment it's actually received, not whenever it
@@ -706,7 +742,7 @@ export default function App() {
     // this whole offline-queue approach, not something new here.
     const trySyncPendingPunches = async () => {
       const pending = loadPendingPunches();
-      if (pending.length === 0) return;
+      if (pending.length === 0) return 0;
       const remaining = [];
       for (const pch of pending) {
         try {
@@ -718,13 +754,22 @@ export default function App() {
       savePendingPunches(remaining);
       setPendingPunches(remaining);
       if (remaining.length !== pending.length) refreshLive({ fresh: true });
+      return pending.length - remaining.length;
     };
-    const trySyncAll = async () => { await trySyncPendingPunches(); await trySyncPendingDoctors(); await trySyncPendingVisits(); trySyncPendingOrders(); trySyncPendingSamples(); trySyncPendingFollowUps(); };
+    const trySyncAll = async () => {
+      const punches = await trySyncPendingPunches();
+      const doctors = await trySyncPendingDoctors();
+      const fromVisits = await trySyncPendingVisits();
+      const orders = (await trySyncPendingOrders()) + fromVisits.orders;
+      const samples = (await trySyncPendingSamples()) + fromVisits.samples;
+      const followUps = (await trySyncPendingFollowUps()) + fromVisits.followUps;
+      reportSynced({ visits: fromVisits.visits, orders, samples, followUps, doctors, punches });
+    };
     trySyncAll();
     const id = setInterval(trySyncAll, 30000);
     window.addEventListener("online", trySyncAll);
     return () => { clearInterval(id); window.removeEventListener("online", trySyncAll); };
-  }, [authState, role, refreshLive, refreshReference]);
+  }, [authState, role, refreshLive, refreshReference, reportSynced]);
 
   const updateSettingsField = useCallback((patch) => {
     settingsDirtyRef.current = true;
@@ -913,6 +958,29 @@ export default function App() {
         @keyframes kb-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
         .kb-route-marker-label { background: none; border: none; box-shadow: none; font-size: 11px; font-weight: 700; color: #fff; }
       `}</style>
+
+      {syncedPopup && (
+        <div
+          role="status"
+          style={{
+            position: "fixed", bottom: 20, left: "50%", transform: "translateX(-50%)", zIndex: 500,
+            background: "#1F2A24", color: "#FAF7F2", borderRadius: 10, padding: "12px 16px",
+            boxShadow: "0 6px 20px rgba(0,0,0,0.25)", maxWidth: "90vw", display: "flex", alignItems: "center", gap: 10,
+          }}
+        >
+          <Check size={16} color="#8FD6A8" style={{ flexShrink: 0 }} />
+          <div>
+            <div style={{ fontSize: 13.5, fontWeight: 600 }}>Saved</div>
+            <div style={{ fontSize: 12, color: "#C9C2B2" }}>{syncedPopup.parts.join(", ")} — now synced.</div>
+          </div>
+          <button
+            onClick={() => setSyncedPopup(null)}
+            style={{ background: "none", border: "none", color: "#C9C2B2", padding: 4, marginLeft: 4, flexShrink: 0 }}
+          >
+            <X size={15} />
+          </button>
+        </div>
+      )}
 
       <header style={{ borderBottom: "1px solid #E5DFD3", padding: "18px 24px", display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
         <div>
