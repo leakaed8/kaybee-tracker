@@ -102,6 +102,32 @@ const savePendingOrders = (list) => {
   try { localStorage.setItem(PENDING_ORDERS_KEY, JSON.stringify(list)); } catch { /* storage unavailable — nothing more we can do */ }
 };
 
+// Same idea, for samples given during a visit (pharmacy or doctor) — used to
+// force the whole post-visit flow (sample-giving, follow-up) to skip
+// straight to "done" whenever there was no reception, since neither step
+// supported queuing offline. They do now (see attachPendingSamples/
+// queueSamplesOffline below), so a doctor or pharmacy visit logged with no
+// signal at all no longer has to lose the sample/follow-up record just
+// because the visit itself hadn't synced yet.
+const PENDING_SAMPLES_KEY = "kb_pending_samples";
+const loadPendingSamples = () => {
+  try { return JSON.parse(localStorage.getItem(PENDING_SAMPLES_KEY) || "[]"); } catch { return []; }
+};
+const savePendingSamples = (list) => {
+  try { localStorage.setItem(PENDING_SAMPLES_KEY, JSON.stringify(list)); } catch { /* storage unavailable — nothing more we can do */ }
+};
+
+// Same idea, for a follow-up scheduled/stopped right after a visit — same
+// reasoning as PENDING_SAMPLES_KEY above. `action` is "schedule" or "stop",
+// matching which of api.scheduleFollowUp/api.stopFollowUp to retry with.
+const PENDING_FOLLOWUPS_KEY = "kb_pending_followups";
+const loadPendingFollowUps = () => {
+  try { return JSON.parse(localStorage.getItem(PENDING_FOLLOWUPS_KEY) || "[]"); } catch { return []; }
+};
+const savePendingFollowUps = (list) => {
+  try { localStorage.setItem(PENDING_FOLLOWUPS_KEY, JSON.stringify(list)); } catch { /* storage unavailable — nothing more we can do */ }
+};
+
 // An in-progress order (items, discount, offer groups) the rep deliberately
 // paused on — not ready to finalize with the pharmacist yet — saved via
 // "Save for later" in OrderBuilder. Deliberately local-only, same as the
@@ -429,6 +455,8 @@ export default function App() {
   const [pendingOrderCount, setPendingOrderCount] = useState(() => loadPendingOrders().length);
   const [pendingDoctors, setPendingDoctors] = useState(() => loadPendingDoctors());
   const [pendingPunches, setPendingPunches] = useState(() => loadPendingPunches());
+  const [pendingSamplesCount, setPendingSamplesCount] = useState(() => loadPendingSamples().length);
+  const [pendingFollowUpsCount, setPendingFollowUpsCount] = useState(() => loadPendingFollowUps().length);
 
   const queuePunchOffline = useCallback((type, coords) => {
     const localKey = `local_${Date.now()}_${Math.random().toString(36).slice(2)}`;
@@ -493,6 +521,59 @@ export default function App() {
     savePendingVisits(pending);
   }, [queueOrderOffline]);
 
+  const queueSamplesOffline = useCallback((entry) => {
+    const pending = [...loadPendingSamples(), entry];
+    savePendingSamples(pending);
+    setPendingSamplesCount(pending.length);
+  }, []);
+
+  // Same "ride along on the still-queued visit" pattern as attachPendingOrder
+  // above — samples given during a visit that hasn't synced yet have no real
+  // visitId to send until that visit does.
+  const attachPendingSamples = useCallback((localKey, payload) => {
+    const pending = loadPendingVisits();
+    const idx = pending.findIndex((v) => v.localKey === localKey);
+    if (idx === -1) {
+      queueSamplesOffline({ payload, queuedAt: new Date().toISOString() });
+      return;
+    }
+    pending[idx] = { ...pending[idx], pendingSamples: payload };
+    savePendingVisits(pending);
+  }, [queueSamplesOffline]);
+
+  const queueFollowUpOffline = useCallback((entry) => {
+    const pending = [...loadPendingFollowUps(), entry];
+    savePendingFollowUps(pending);
+    setPendingFollowUpsCount(pending.length);
+  }, []);
+
+  // Same pattern again, for whichever follow-up action (schedule or stop)
+  // the rep took right after a still-queued visit.
+  const attachPendingFollowUp = useCallback((localKey, action, payload) => {
+    const pending = loadPendingVisits();
+    const idx = pending.findIndex((v) => v.localKey === localKey);
+    if (idx === -1) {
+      queueFollowUpOffline({ action, payload, queuedAt: new Date().toISOString() });
+      return;
+    }
+    pending[idx] = { ...pending[idx], pendingFollowUp: { action, payload } };
+    savePendingVisits(pending);
+  }, [queueFollowUpOffline]);
+
+  // Patches the notes field directly onto a visit that's still sitting in
+  // the offline queue — there's no server-side visit to PATCH yet, so
+  // unlike persistPendingNotes' normal onUpdateVisit call, this just
+  // corrects the same local entry that will itself sync later with these
+  // notes already included. Matches by localKey, same as the attach
+  // functions above.
+  const patchPendingVisitNotes = useCallback((localKey, notes) => {
+    const pending = loadPendingVisits();
+    const idx = pending.findIndex((v) => v.localKey === localKey);
+    if (idx === -1) return;
+    pending[idx] = { ...pending[idx], notes };
+    savePendingVisits(pending);
+  }, []);
+
   useEffect(() => {
     if (authState !== "in" || role !== "rep") return;
     const trySyncPendingVisits = async () => {
@@ -516,6 +597,27 @@ export default function App() {
               await api.createOrder({ ...v.pendingOrder, visitId: created.id });
             } catch (orderErr) {
               queueOrderOffline({ payload: { ...v.pendingOrder, visitId: created.id }, queuedAt: new Date().toISOString() });
+            }
+          }
+          // Same idea for samples given and a follow-up scheduled/stopped
+          // right after this visit — each only had the chance to ride along
+          // because the visit itself had no real id yet; now that it does,
+          // try them for real, falling back to their own ordinary pending
+          // queue (not lost) if reception drops again mid-way.
+          if (v.pendingSamples) {
+            try {
+              await api.addSamples({ ...v.pendingSamples, visitId: created.id });
+            } catch (samplesErr) {
+              queueSamplesOffline({ payload: { ...v.pendingSamples, visitId: created.id }, queuedAt: new Date().toISOString() });
+            }
+          }
+          if (v.pendingFollowUp) {
+            const { action, payload } = v.pendingFollowUp;
+            try {
+              if (action === "stop") await api.stopFollowUp({ ...payload, visitId: created.id });
+              else await api.scheduleFollowUp({ ...payload, visitId: created.id });
+            } catch (followUpErr) {
+              queueFollowUpOffline({ action, payload: { ...payload, visitId: created.id }, queuedAt: new Date().toISOString() });
             }
           }
         } catch (e) {
@@ -543,6 +645,37 @@ export default function App() {
       }
       savePendingOrders(remaining);
       setPendingOrderCount(remaining.length);
+      if (remaining.length !== pending.length) refreshLive({ fresh: true });
+    };
+    const trySyncPendingSamples = async () => {
+      const pending = loadPendingSamples();
+      if (pending.length === 0) return;
+      const remaining = [];
+      for (const s of pending) {
+        try {
+          await api.addSamples(s.payload);
+        } catch (e) {
+          remaining.push(s);
+        }
+      }
+      savePendingSamples(remaining);
+      setPendingSamplesCount(remaining.length);
+      if (remaining.length !== pending.length) refreshLive({ fresh: true });
+    };
+    const trySyncPendingFollowUps = async () => {
+      const pending = loadPendingFollowUps();
+      if (pending.length === 0) return;
+      const remaining = [];
+      for (const f of pending) {
+        try {
+          if (f.action === "stop") await api.stopFollowUp(f.payload);
+          else await api.scheduleFollowUp(f.payload);
+        } catch (e) {
+          remaining.push(f);
+        }
+      }
+      savePendingFollowUps(remaining);
+      setPendingFollowUpsCount(remaining.length);
       if (remaining.length !== pending.length) refreshLive({ fresh: true });
     };
     // Runs before trySyncPendingVisits — a visit queued against a doctor
@@ -586,7 +719,7 @@ export default function App() {
       setPendingPunches(remaining);
       if (remaining.length !== pending.length) refreshLive({ fresh: true });
     };
-    const trySyncAll = async () => { await trySyncPendingPunches(); await trySyncPendingDoctors(); await trySyncPendingVisits(); trySyncPendingOrders(); };
+    const trySyncAll = async () => { await trySyncPendingPunches(); await trySyncPendingDoctors(); await trySyncPendingVisits(); trySyncPendingOrders(); trySyncPendingSamples(); trySyncPendingFollowUps(); };
     trySyncAll();
     const id = setInterval(trySyncAll, 30000);
     window.addEventListener("online", trySyncAll);
@@ -807,6 +940,16 @@ export default function App() {
               ⏳ {pendingPunches.length} punch{pendingPunches.length === 1 ? "" : "es"} waiting for signal to sync
             </div>
           )}
+          {pendingSamplesCount > 0 && (
+            <div style={{ fontSize: 11, color: "#C17817", marginTop: 2 }}>
+              ⏳ {pendingSamplesCount} sample record{pendingSamplesCount === 1 ? "" : "s"} waiting for signal to sync
+            </div>
+          )}
+          {pendingFollowUpsCount > 0 && (
+            <div style={{ fontSize: 11, color: "#C17817", marginTop: 2 }}>
+              ⏳ {pendingFollowUpsCount} follow-up{pendingFollowUpsCount === 1 ? "" : "s"} waiting for signal to sync
+            </div>
+          )}
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
           <span style={{ fontSize: 13, fontWeight: 500, color: "#5B5445", background: "#F0EBE0", borderRadius: 8, padding: "9px 16px" }}>
@@ -920,6 +1063,11 @@ export default function App() {
                 onQueueOrderOffline={queueOrderOffline}
                 pendingOrderCount={pendingOrderCount}
                 onAttachPendingOrder={attachPendingOrder}
+                onQueueSamplesOffline={queueSamplesOffline}
+                onAttachPendingSamples={attachPendingSamples}
+                onQueueFollowUpOffline={queueFollowUpOffline}
+                onAttachPendingFollowUp={attachPendingFollowUp}
+                onPatchPendingVisitNotes={patchPendingVisitNotes}
                 competitors={competitors}
                 myLastPunch={effectiveLastPunch}
               />
@@ -2609,7 +2757,7 @@ function DoctorHistoryModal({ visits, onClose }) {
 }
 
 // ---------- Check-In View (rep) ----------
-function CheckInView({ clients, doctors, nutritionists = [], products, offers, repName, isSupervisor, isSalesRep, isMedRep, onQuickAddDoctor, onAddVisit, onUpdateVisit, onCancelSavedVisit, onCancelPendingVisit, onCreateOrder, onUpdateOrder, onRequestDeleteOrder, onPunch, onQueueOffline, pendingVisitCount, onQueueOrderOffline, pendingOrderCount, onAttachPendingOrder, competitors, myLastPunch }) {
+function CheckInView({ clients, doctors, nutritionists = [], products, offers, repName, isSupervisor, isSalesRep, isMedRep, onQuickAddDoctor, onAddVisit, onUpdateVisit, onCancelSavedVisit, onCancelPendingVisit, onCreateOrder, onUpdateOrder, onRequestDeleteOrder, onPunch, onQueueOffline, pendingVisitCount, onQueueOrderOffline, pendingOrderCount, onAttachPendingOrder, onQueueSamplesOffline, onAttachPendingSamples, onQueueFollowUpOffline, onAttachPendingFollowUp, onPatchPendingVisitNotes, competitors, myLastPunch }) {
   // Sales rep (Pharmacies + Supplement Stores) and med rep (Doctors +
   // Nutritionists/Dietitians) are independent, combinable flags — a rep can
   // be both, in which case every entity type below is available. Neither
@@ -3213,11 +3361,28 @@ function CheckInView({ clients, doctors, nutritionists = [], products, offers, r
     setDoctorInsight(""); setCommitment(""); setPatientsToTry(""); setCallOutcome(""); setKeyLearning(""); setNextAction("");
     setVisitError(""); setLocError("");
     setFollowUpStatus(null);
-    // Pharmacies/supplement stores still get offered the order question —
-    // that's the one later step that itself supports queuing offline (via
-    // onAttachPendingOrder). Doctors have nothing left to offer offline —
-    // no synced visitId yet to attach a follow-up to, same limitation as
-    // before this redesign.
+    // A doctor visit decides its follow-up INSIDE the same postcall form
+    // (followUpChoice/showStopFollowUp/smartiObjective/stopFollowUpReason,
+    // all already set by the time Save was pressed) rather than in a later
+    // step — so that decision has to ride along on the queued visit here,
+    // the same way a pharmacy order rides along via onAttachPendingOrder,
+    // or it would otherwise just be silently thrown away. Pharmacies decide
+    // their own follow-up LATER (the separate "followup" step, reached via
+    // "orderPrompt" -> "sample" below, which already supports queuing
+    // offline on its own) — this is a no-op for them, since none of that
+    // state is set yet at this point in their flow.
+    if (isDoctorEntity && onAttachPendingFollowUp) {
+      if (showStopFollowUp) {
+        onAttachPendingFollowUp(localKey, "stop", { entityName: client, entityType, reason: stopFollowUpReason.trim() });
+      } else if (followUpChoice === "custom") {
+        const days = Number(customFollowUpDays);
+        if (Number.isInteger(days) && days >= 1 && days <= 365) {
+          onAttachPendingFollowUp(localKey, "schedule", { entityName: client, entityType, days, smartiObjective: smartiObjective.trim() });
+        }
+      } else if (followUpChoice) {
+        onAttachPendingFollowUp(localKey, "schedule", { entityName: client, entityType, presetKey: followUpChoice, smartiObjective: smartiObjective.trim() });
+      }
+    }
     goToStep(!isDoctorEntity ? "orderPrompt" : "done");
   };
   const saveOffline = () => queueOfflineAndFinish();
@@ -3237,7 +3402,36 @@ function CheckInView({ clients, doctors, nutritionists = [], products, offers, r
   // finishing the follow-up step over a non-critical notes save.
   const persistPendingNotes = async (targetVisit) => {
     if (isDoctorStyleEntity || !notes.trim()) return;
+    // A still-queued visit has no server id to PATCH yet — correct the
+    // same local entry instead, since it'll sync later with these notes
+    // already included (see onPatchPendingVisitNotes).
+    if (targetVisit.pending) {
+      if (onPatchPendingVisitNotes) onPatchPendingVisitNotes(targetVisit.localKey, notes);
+      return;
+    }
     try { await onUpdateVisit(targetVisit.id, { notes }); } catch (e) { /* non-critical, swallowed */ }
+  };
+
+  // Shared by all three follow-up actions below — tries the real call, and
+  // on no reception (not a real rejection, which still surfaces normally),
+  // falls back to the same "ride along on a still-queued visit, else queue
+  // independently" pattern OrderBuilder already established for orders. A
+  // doctor visit used to have literally nothing left it could do offline
+  // (see queueOfflineAndFinish's old comment on this) — this is the fix.
+  const trySaveFollowUp = async (action, payload, targetVisit) => {
+    try {
+      if (action === "stop") await api.stopFollowUp(payload);
+      else await api.scheduleFollowUp(payload);
+    } catch (e) {
+      if (!isNetworkError(e)) throw e;
+      if (targetVisit.pending && onAttachPendingFollowUp) {
+        onAttachPendingFollowUp(targetVisit.localKey, action, payload);
+      } else if (onQueueFollowUpOffline) {
+        onQueueFollowUpOffline({ action, payload, queuedAt: new Date().toISOString() });
+      } else {
+        throw e;
+      }
+    }
   };
 
   const scheduleFollowUp = async (presetKey, visitOverride) => {
@@ -3246,13 +3440,13 @@ function CheckInView({ clients, doctors, nutritionists = [], products, offers, r
     setFollowUpError("");
     try {
       await persistPendingNotes(targetVisit);
-      await api.scheduleFollowUp({
+      await trySaveFollowUp("schedule", {
         entityName: targetVisit.client,
         entityType,
         presetKey,
         visitId: targetVisit.id,
         smartiObjective: isDoctorStyleEntity ? smartiObjective.trim() : "",
-      });
+      }, targetVisit);
       setFollowUpStatus("set");
       setStep("done");
     } catch (e) {
@@ -3273,13 +3467,13 @@ function CheckInView({ clients, doctors, nutritionists = [], products, offers, r
     setFollowUpError("");
     try {
       await persistPendingNotes(targetVisit);
-      await api.scheduleFollowUp({
+      await trySaveFollowUp("schedule", {
         entityName: targetVisit.client,
         entityType,
         days,
         visitId: targetVisit.id,
         smartiObjective: isDoctorStyleEntity ? smartiObjective.trim() : "",
-      });
+      }, targetVisit);
       setFollowUpStatus("set");
       setStep("done");
     } catch (e) {
@@ -3298,12 +3492,12 @@ function CheckInView({ clients, doctors, nutritionists = [], products, offers, r
     setFollowUpError("");
     try {
       await persistPendingNotes(targetVisit);
-      await api.stopFollowUp({
+      await trySaveFollowUp("stop", {
         entityName: targetVisit.client,
         entityType,
         reason: stopFollowUpReason.trim(),
         visitId: targetVisit.id,
-      });
+      }, targetVisit);
       setFollowUpStatus("stopped");
       setStep("done");
     } catch (e) {
@@ -4414,7 +4608,7 @@ function CheckInView({ clients, doctors, nutritionists = [], products, offers, r
               >
                 Yes, add order
               </button>
-              <button onClick={() => goToStep(lastVisit.pending ? "done" : !isDoctorEntity ? "sample" : "followup")} style={{ padding: "7px 14px", borderRadius: 8, border: "1px solid #E5DFD3", background: "#fff", fontSize: 12.5 }}>
+              <button onClick={() => goToStep(!isDoctorEntity ? "sample" : "followup")} style={{ padding: "7px 14px", borderRadius: 8, border: "1px solid #E5DFD3", background: "#fff", fontSize: 12.5 }}>
                 No
               </button>
             </div>
@@ -4523,7 +4717,7 @@ function CheckInView({ clients, doctors, nutritionists = [], products, offers, r
             onQueueOrderOffline={onQueueOrderOffline}
             pendingVisitLocalKey={lastVisit.pending ? lastVisit.localKey : null}
             onAttachPendingOrder={onAttachPendingOrder}
-            onDone={() => { loadRecentOrders(); loadTodayOrders(); goToStep(lastVisit.pending ? "done" : "sample"); }}
+            onDone={() => { loadRecentOrders(); loadTodayOrders(); goToStep("sample"); }}
           />
         </>
       )}
@@ -4535,6 +4729,9 @@ function CheckInView({ clients, doctors, nutritionists = [], products, offers, r
             clientName={lastVisit.client}
             visitId={lastVisit.id}
             products={products}
+            pendingVisitLocalKey={lastVisit.pending ? lastVisit.localKey : null}
+            onQueueSamplesOffline={onQueueSamplesOffline}
+            onAttachPendingSamples={onAttachPendingSamples}
             onDone={() => goToStep("followup")}
           />
         </>
@@ -5058,7 +5255,7 @@ function downloadOrderPdf(order, stockWarnings = []) {
 // an extra add-on after their order. onDone is called with whatever items
 // were actually given (possibly empty), so the caller can suggest the same
 // items when asking about the next visit's sample need.
-function PharmacySampleStep({ clientName, visitId, products, onDone }) {
+function PharmacySampleStep({ clientName, visitId, products, pendingVisitLocalKey, onQueueSamplesOffline, onAttachPendingSamples, onDone }) {
   const [asked, setAsked] = useState(null); // null | "yes" | "no"
   const [itemQuery, setItemQuery] = useState("");
   const [qty, setQty] = useState("");
@@ -5086,11 +5283,23 @@ function PharmacySampleStep({ clientName, visitId, products, onDone }) {
     if (items.length === 0) { onDone([]); return; }
     setSaving(true);
     setError("");
+    const payload = { entityName: clientName, visitId, items };
     try {
-      await api.addSamples({ entityName: clientName, visitId, items });
+      await api.addSamples(payload);
       onDone(items);
     } catch (e) {
-      setError(e?.message || "Couldn't save the samples.");
+      // No reception — same "ride along on the still-queued visit, else
+      // queue independently" pattern OrderBuilder already uses for orders,
+      // so a sample given during a visit with no signal isn't just lost.
+      if (isNetworkError(e) && pendingVisitLocalKey && onAttachPendingSamples) {
+        onAttachPendingSamples(pendingVisitLocalKey, payload);
+        onDone(items);
+      } else if (isNetworkError(e) && onQueueSamplesOffline) {
+        onQueueSamplesOffline({ payload, queuedAt: new Date().toISOString() });
+        onDone(items);
+      } else {
+        setError(e?.message || "Couldn't save the samples.");
+      }
     } finally {
       setSaving(false);
     }
